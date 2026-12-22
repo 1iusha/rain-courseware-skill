@@ -8,6 +8,14 @@ description: 批量导出雨课堂（yuketang.cn）课堂课件为 PDF，并在�
 把雨课堂课程里每一节课的课件（PPT）批量导出成 PDF，按课件标题（章节名）命名；
 再把导出的目录整理干净：校验完整性、识别空壳、去掉重复、统一命名。
 
+## 下载后继续制作复习讲义
+
+只要求下载或整理时，保留原始导出格式，完成校验后结束。用户同时要求制作复习讲义、PDF 排版、在线阅读页或沿用离散数学样式时，继续下面的步骤。
+
+1. 将课件文件名、原章号、逐份页数、缺章与疑似重复项交给 [ppt2notes](https://github.com/1iusha/ppt2notes/blob/main/SKILL.md)。已有课件时直接读取，避免重复下载。区分导出的幻灯片和另行排版的复习讲义，保持原件不变。
+2. 读取 [讲义模板约定](https://github.com/1iusha/ppt2notes/blob/main/references/reader.md)。图片页需要核对原图中的公式、图表和例题页码。采用 [离散数学](https://1iusha.github.io/discrete-math/) 的青绿几何封面、宋体标题、章节目录和复习工具。通过 ppt2notes 的 `templates/notes.html`、`assets/reader/` 与 `scripts/build.py` 生成，避免根据文字重新设计。
+3. 运行 `scripts/check_reader.py`，同时检查 PDF 页图。仅交付用户指定格式。只在要求发布时部署讲义，保留原站，不将导出原件和登录信息上传到阅读页。
+
 ## 适用场景
 
 - 用户说「把雨课堂的课件/PPT/讲义全部下载下来」
