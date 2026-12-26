@@ -1,7 +1,7 @@
 """雨课堂课件目录整理：完整性校验 / 空壳识别 / 内容去重 / 章节命名。
 
 配合 fetch_courseware.py 使用：下载完成后跑一遍，把目录整理干净。
-默认只打印计划（dry-run），加 --apply 才真的删除和改名。
+默认只打印计划（dry-run），加 --apply 才真的隔离和改名。
 
 用法：
   py organize_courseware.py --dir "C:\\Users\\me\\Desktop\\离散数学课件"
@@ -9,10 +9,8 @@
   py organize_courseware.py --dir . --apply --name-map names.json
 
 判定规则：
-  1. 空壳：页数 <= 1，或体积 < --min-kb，或（开启 --content 时）页数不到同组最大的 40%
-     且页面内容基本被覆盖。
-  2. 重复：字节完全相同（sha256）；或 --content 下同组文件 A 有 >= --overlap 的页面
-     能在 B 中找到（A 是 B 的子集）且 B 更大更完整。
+  1. 页数、总体积或每页体积不足的文件需要人工复核。
+  2. 同组字节相同或 --content 下至少 90% 页面被更长版本覆盖时，优先保留完整版本。
   3. 命名：去掉脚本导出重名时追加的 " -2"、" -3"；仍重名则保留序号。
      需要按小节细分时用 --name-map 指定「原文件名 -> 新文件名」。
 """
@@ -24,6 +22,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 # fetch_courseware.py 重名时追加的后缀："xxx -2"（有空格）。
 # 注意不要动 "离散数学-4"、"离散数学（2）" 这类：中文括号/无空格连字符是课件原名的一部分，
@@ -51,7 +50,7 @@ def page_count(path):
         except Exception:  # noqa: BLE001
             pass
     try:
-        import fitz  # noqa: F401
+        import pymupdf as fitz
 
         doc = fitz.open(path)
         n = doc.page_count
@@ -71,7 +70,7 @@ def page_count(path):
 def fingerprint(path, zoom=0.06):
     """每页缩略图的灰度向量（已去均值、归一化），用于判断两份 PDF 是否同一份课件。"""
     try:
-        import fitz
+        import pymupdf as fitz
         import numpy as np
     except Exception:  # noqa: BLE001
         return None
@@ -87,12 +86,14 @@ def fingerprint(path, zoom=0.06):
         norm = np.linalg.norm(vec)
         rows.append(vec / norm if norm > 1e-6 else vec)
     doc.close()
-    return np.array(rows)
+    return np.array(rows) if len({row.size for row in rows}) == 1 else None
 
 
 def overlap_ratio(fp_a, fp_b, threshold=0.98):
     """A 中有多少比例的页面能在 B 里找到近乎相同的一页。"""
     if fp_a is None or fp_b is None or len(fp_a) == 0 or len(fp_b) == 0:
+        return 0.0
+    if fp_a.shape[1] != fp_b.shape[1]:
         return 0.0
     best = (fp_a @ fp_b.T).max(axis=1)
     return float((best > threshold).mean())
@@ -140,11 +141,11 @@ def mark_quality(files, min_kb, min_pages, min_kb_per_page):
         elif f["kb_per_page"] < min_kb_per_page:
             reasons.append("每页仅 %.0fKB，疑似未加载完" % f["kb_per_page"])
         f["shell_reasons"] = reasons
-        f["status"] = "空壳" if reasons else "完整"
+        f["status"] = "待复核" if reasons else "完整"
 
 
 def group_and_dedup(files, use_content, overlap):
-    """同组（去掉 -2 后缀后同名）内部去重，返回 {file: 删除理由}。"""
+    """同组（去掉 -2 后缀后同名）内部去重，返回 {file: 隔离理由}。"""
     groups = {}
     for f in files:
         groups.setdefault(f["group"], []).append(f)
@@ -157,7 +158,7 @@ def group_and_dedup(files, use_content, overlap):
             by_sha.setdefault(f["sha"], []).append(f)
         for same in by_sha.values():
             if len(same) > 1:
-                same.sort(key=lambda x: x["file"])
+                same.sort(key=lambda x: (x["name"] != x["group"], x["file"]))
                 for f in same[1:]:
                     drops[f["file"]] = "与 %s 字节完全相同" % same[0]["file"]
 
@@ -177,11 +178,11 @@ def group_and_dedup(files, use_content, overlap):
                         drops[small["file"]] = "%.0f%% 页面已被 %s 覆盖" % (ratio * 100, big["file"])
                         break
 
-        # 3) 空壳：1 页 / 体积过小的导出是没导全，直接删
+        # 3) 单页或小文件可能未导全，移到待复核目录
         for f in members:
-            if f["file"] in drops or f["status"] != "空壳":
+            if f["file"] in drops or f["status"] != "待复核":
                 continue
-            drops[f["file"]] = "空壳（%s）" % "、".join(f["shell_reasons"])
+            drops[f["file"]] = "疑似不完整（%s）" % "、".join(f["shell_reasons"])
     return drops
 
 
@@ -189,7 +190,7 @@ def plan_names(files, drops, name_map):
     """给保留下来的文件分配最终文件名。
 
     只有两种情况会改名：
-      1. 同一组的其它版本都被删了 —— 去掉 " -2" 后缀，恢复成干净的章节名；
+      1. 同一组的其它版本都已移出 —— 去掉 " -2" 后缀，恢复成干净的章节名；
       2. 用户在 --name-map 里显式指定。
     同组还有多份（同一章被拆成上/下两段）时保持原名，避免凭空捏造章节号。
     """
@@ -210,11 +211,14 @@ def plan_names(files, drops, name_map):
             target = f["name"]
         target = re.sub(r"\s+", " ", target).strip()
         target = re.sub(r'[\\/:*?"<>|]+', "-", target)
+        target = re.sub(r"(?i)\.pdf$", "", target).rstrip(" .")
+        if not target:
+            raise ValueError("文件名不能为空")
         base, k = target, 2
-        while target in used:
+        while target.casefold() in used:
             target = "%s -%d" % (base, k)
             k += 1
-        used.add(target)
+        used.add(target.casefold())
         result[f["file"]] = target
     return result
 
@@ -222,7 +226,7 @@ def plan_names(files, drops, name_map):
 def main():
     ap = argparse.ArgumentParser(description="整理雨课堂导出的课件目录")
     ap.add_argument("--dir", required=True, help="课件目录")
-    ap.add_argument("--apply", action="store_true", help="真的删除/改名（默认只打印计划）")
+    ap.add_argument("--apply", action="store_true", help="真的隔离/改名（默认只打印计划）")
     ap.add_argument("--min-kb", type=float, default=150, help="整份 PDF 最小体积，默认 150")
     ap.add_argument("--min-pages", type=int, default=2, help="最少页数，默认 2")
     ap.add_argument("--min-kb-per-page", type=float, default=20, help="每页最小体积，默认 20KB")
@@ -244,10 +248,24 @@ def main():
         with open(args.name_map, encoding="utf-8-sig") as fh:
             name_map = json.load(fh)
 
+    if args.json and (args.json.lower().endswith(".pdf") or
+                      (args.name_map and os.path.realpath(args.name_map) == os.path.realpath(args.json))):
+        ap.error("报告路径不能覆盖 PDF 或命名表")
+    if not 0 < args.overlap <= 1:
+        ap.error("--overlap 应在 (0, 1] 内")
+    if args.content:
+        try:
+            import pymupdf
+            import numpy
+        except ImportError:
+            ap.error("--content 需要 python -m pip install pymupdf numpy")
     files = scan(folder)
     if not files:
         print("目录里没有 PDF: %s" % folder)
-        return 1
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as fh:
+                json.dump([], fh)
+        return 0
     mark_quality(files, args.min_kb, args.min_pages, args.min_kb_per_page)
     drops = group_and_dedup(files, args.content, args.overlap)
     names = plan_names(files, drops, name_map)
@@ -256,7 +274,7 @@ def main():
     print("-" * 88)
     for f in files:
         if f["file"] in drops:
-            print("%-42s %5d %8.1fMB  删除：%s" % (f["name"], f["pages"], f["kb"] / 1024, drops[f["file"]]))
+            print("%-42s %5d %8.1fMB  隔离：%s" % (f["name"], f["pages"], f["kb"] / 1024, drops[f["file"]]))
         else:
             target = names[f["file"]]
             action = "保留" if target == f["name"] else "改名为 %s.pdf" % target
@@ -266,28 +284,47 @@ def main():
     renamed = sum(1 for f in files if f["file"] not in drops and names[f["file"]] != f["name"])
     total_pages = sum(f["pages"] for f in files if f["file"] not in drops)
     print("-" * 88)
-    print("共 %d 份：保留 %d 份（%d 页），删除 %d 份，改名 %d 份"
+    print("共 %d 份：保留 %d 份（%d 页），隔离 %d 份，改名 %d 份"
           % (len(files), len(files) - removed, total_pages, removed, renamed))
 
+    review = None
     if args.apply:
-        for f in files:
-            if f["file"] in drops:
-                os.remove(f["path"])
-        # 先改成临时名再改目标名，避免 A->B、B->A 互相覆盖
-        pending = [(f["file"], names[f["file"]] + ".pdf", f["path"]) for f in files
+        pending = [(f["file"], names[f["file"]] + ".pdf") for f in files
                    if f["file"] not in drops and names[f["file"]] != f["name"]]
-        for i, (old, new, path) in enumerate(pending):
-            tmp = os.path.join(folder, ".renaming-%d.tmp" % i)
-            os.rename(path, tmp)
-        for i, (old, new, path) in enumerate(pending):
-            os.rename(os.path.join(folder, ".renaming-%d.tmp" % i), os.path.join(folder, new))
+        if drops or pending:
+            review = tempfile.mkdtemp(prefix="待复核-", dir=folder)
+            staged, finished = [], []
+            try:
+                for old in list(drops) + [old for old, _ in pending]:
+                    os.rename(os.path.join(folder, old), os.path.join(review, old))
+                    staged.append(old)
+                for old, new in pending:
+                    dest = os.path.join(folder, new)
+                    if os.path.lexists(dest):
+                        raise FileExistsError(dest)
+                    os.rename(os.path.join(review, old), dest)
+                    finished.append((old, new))
+            except OSError:
+                for old, new in reversed(finished):
+                    os.rename(os.path.join(folder, new), os.path.join(review, old))
+                for old in staged:
+                    os.rename(os.path.join(review, old), os.path.join(folder, old))
+                os.rmdir(review)
+                raise
+            if not drops:
+                os.rmdir(review)
+                review = None
+            else:
+                print("复核目录（保留原文件名）:", review)
         print("已执行。" if (removed or renamed) else "没有需要改动的内容。")
     else:
         print("这是预览。确认无误后加 --apply 执行。")
 
     if args.json:
         payload = [{"file": f["file"], "pages": f["pages"], "bytes": f["bytes"],
-                    "status": f["status"], "deleted": f["file"] in drops,
+                    "status": f["status"], "deleted": False,
+                    "needs_review": f["file"] in drops,
+                    "review_path": os.path.join(review, f["file"]) if review and f["file"] in drops else None,
                     "reason": drops.get(f["file"], ""),
                     "renamed_to": names.get(f["file"], "")} for f in files]
         with open(args.json, "w", encoding="utf-8") as fh:

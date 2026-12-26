@@ -6,6 +6,20 @@
 打印预览页，脚本用 Chrome DevTools Protocol（CDP）驱动这个页面直接调用
 `Page.printToPDF` 生成 PDF，不必一页页手动另存。
 
+## 先预览，再整理
+
+已导出的 PDF 可以直接在本地整理，无需登录。建议安装 `pypdf` 以准确统计页数。
+
+```powershell
+py -m pip install pypdf
+py scripts/organize_courseware.py --dir ./course --json plan.json
+py scripts/organize_courseware.py --dir ./course --apply --json result.json
+```
+
+仅在看过预览后运行最后一行。单页讲义、压缩过的课件也可能触发阈值。整理器将疑似不完整或重复的文件移至 `待复核-*` 子目录，下次扫描会跳过子目录。核对后可将所需文件移回，遇到同名文件请先另取名称。报告中 `needs_review` 表示需要核对，`review_path` 给出实际移入路径。下载命令的 `--organize` 会直接执行这一整理步骤，下载阶段的重试和覆盖规则独立于整理操作。
+
+运行离线测试可用 `python -m unittest discover -s tests -v`。
+
 ## 内容
 
 | 文件 | 作用 |
